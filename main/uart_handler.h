@@ -18,6 +18,8 @@
 // Maximum networks that can be stored
 #define MAX_NETWORKS        64
 #define MAX_SSID_LEN        33
+/* JanOS OUI names are at most 60 bytes (VENDOR_RECORD_NAME_BYTES). */
+#define MAX_VENDOR_LEN      61
 #define MAX_BSSID_LEN       18
 #define MAX_SECURITY_LEN    24
 #define MAX_BAND_LEN        8
@@ -26,6 +28,7 @@
 typedef struct {
     int id;
     char ssid[MAX_SSID_LEN];
+    char vendor[MAX_VENDOR_LEN];
     char bssid[MAX_BSSID_LEN];
     int channel;
     char security[MAX_SECURITY_LEN];
@@ -123,6 +126,15 @@ void uart_set_wifi_connected(bool connected);
  * @return true if pong received within timeout, false otherwise
  */
 bool uart_check_board_ping(int timeout_ms);
+
+/** Cache the JanOS version reported by the `version` command at boot. */
+bool uart_check_janos_version(int timeout_ms);
+
+/** False when version is unknown; safe to call from the UI task. */
+bool uart_janos_version_at_least(int major, int minor, int patch);
+
+/** Read `wps status`: 1 = busy, 0 = idle, -1 = no usable response. */
+int uart_probe_wps_busy(int timeout_ms);
 
 /**
  * @brief Flush pending RX data from UART driver

@@ -16,6 +16,7 @@
 #include <string.h>
 #include <strings.h>
 #include <stdlib.h>
+#include <stdio.h>
 
 static const char *TAG = "UART";
 
@@ -32,12 +33,15 @@ static void *monitor_callback_user_data = NULL;
 
 // Scan state
 static bool is_scanning = false;
+static bool scan_start_confirmed = false;
 static uart_scan_complete_callback_t scan_callback = NULL;
 static void *scan_callback_user_data = NULL;
 static wifi_network_t networks[MAX_NETWORKS];
 static int network_count = 0;
 static char scan_status[64] = "Ready";
 static int64_t scan_last_poll_us = 0;
+static int64_t scan_started_us = 0;
+#define SCAN_ACK_TIMEOUT_US 5000000
 
 // Mutex for thread safety
 static SemaphoreHandle_t uart_mutex = NULL;
@@ -49,6 +53,11 @@ static bool antisurv_active = false;
 
 // Board ping detection state
 static volatile bool pong_received = false;
+static volatile bool janos_version_received = false;
+static int janos_version_major = -1;
+static int janos_version_minor = -1;
+static int janos_version_patch = -1;
+static volatile int wps_probe_result = -1;
 
 // Sub-GHz availability detection state
 static volatile bool subghz_status_seen = false;
@@ -79,7 +88,75 @@ static void log_memory_info(const char *context)
 }
 
 /**
+ * Copy src into dst, always NUL-terminated, never writing past dst_len.
+ */
+static void copy_bounded(char *dst, size_t dst_len, const char *src)
+{
+    size_t i = 0;
+    if (dst_len == 0) return;
+    if (src) {
+        while (i + 1 < dst_len && src[i] != '\0') {
+            dst[i] = src[i];
+            i++;
+        }
+    }
+    dst[i] = '\0';
+}
+
+/**
+ * Unescape one quoted CSV field in place (RFC 4180).
+ *
+ * A quote inside a field is written as "". The field ends at the first
+ * quote that is not part of such a pair. The old JanOS encoder wrapped an
+ * already-quoted field again (`""foo""bar""`); that form is not valid RFC
+ * 4180, so when the second character is a quote followed by payload text
+ * the extra wrapper is stripped. Returns the first character after the
+ * field, or NULL when `p` does not start a quoted field.
+ */
+static char *parse_one_quoted_field(char *p, char **out)
+{
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p != '"') return NULL;
+    p++;
+
+    /* `""` + payload is the double-wrapped legacy form, not an RFC field. */
+    bool legacy = (*p == '"' && p[1] != '"' && p[1] != ',' && p[1] != ' ' &&
+                   p[1] != '\t' && p[1] != '\r' && p[1] != '\n' && p[1] != '\0');
+    if (legacy) p++;
+
+    char *dest = p;
+    char *src = p;
+    *out = dest;
+
+    while (*src) {
+        if (*src == '"') {
+            if (src[1] == '"') {
+                char *after = src + 2;
+                while (*after == ' ' || *after == '\t') after++;
+                /* Legacy closer is the extra "" sitting on the delimiter. */
+                if (legacy && (*after == ',' || *after == '\0' ||
+                               *after == '\r' || *after == '\n')) {
+                    *dest = '\0';
+                    return after;
+                }
+                *dest++ = '"';
+                src += 2;
+                continue;
+            }
+            *dest = '\0';
+            src++;
+            if (legacy && *src == '"') src++;
+            return src;
+        }
+        *dest++ = *src++;
+    }
+    *dest = '\0';
+    return src;
+}
+
+/**
  * @brief Parse quoted CSV fields in-place.
+ * Each field is unescaped: "" inside quotes becomes one ".
  */
 static int parse_quoted_csv_fields(char *line, char **fields, int max_fields)
 {
@@ -90,16 +167,12 @@ static int parse_quoted_csv_fields(char *line, char **fields, int max_fields)
     while (*p && field_count < max_fields) {
         while (*p == ' ' || *p == '\t' || *p == ',') p++;
         if (*p != '"') break;
-        p++;
-        fields[field_count++] = p;
-        while (*p) {
-            if (*p == '"') {
-                *p = '\0';
-                p++;
-                break;
-            }
-            p++;
-        }
+        char *field = NULL;
+        char *next = parse_one_quoted_field(p, &field);
+        if (!next || !field) break;
+        fields[field_count++] = field;
+        if (next == p) break;
+        p = next;
         while (*p == ' ' || *p == '\t') p++;
         if (*p == ',') p++;
     }
@@ -119,7 +192,8 @@ static int find_network_by_bssid(const char *bssid)
 
 /**
  * @brief Parse a CSV network line
- * Format: "1","SSID","","BSSID","channel","security","rssi","band","vendor"
+ * Format: "index","SSID","vendor","BSSID","channel","auth","RSSI","band"
+ * Quotes and commas inside SSID/vendor follow RFC 4180 ("" is one ").
  */
 static bool parse_network_line(const char *line, wifi_network_t *network)
 {
@@ -134,16 +208,13 @@ static bool parse_network_line(const char *line, wifi_network_t *network)
     int field_count = parse_quoted_csv_fields(str, fields, 12);
     if (field_count >= 8) {
         network->id = atoi(fields[0]);
-        strncpy(network->ssid, fields[1], MAX_SSID_LEN - 1);
-        network->ssid[MAX_SSID_LEN - 1] = '\0';
-        strncpy(network->bssid, fields[3], MAX_BSSID_LEN - 1);
-        network->bssid[MAX_BSSID_LEN - 1] = '\0';
+        copy_bounded(network->ssid, sizeof(network->ssid), fields[1]);
+        copy_bounded(network->vendor, sizeof(network->vendor), fields[2]);
+        copy_bounded(network->bssid, sizeof(network->bssid), fields[3]);
         network->channel = atoi(fields[4]);
-        strncpy(network->security, fields[5], MAX_SECURITY_LEN - 1);
-        network->security[MAX_SECURITY_LEN - 1] = '\0';
+        copy_bounded(network->security, sizeof(network->security), fields[5]);
         network->rssi = atoi(fields[6]);
-        strncpy(network->band, fields[7], MAX_BAND_LEN - 1);
-        network->band[MAX_BAND_LEN - 1] = '\0';
+        copy_bounded(network->band, sizeof(network->band), fields[7]);
         network->selected = false;
     }
     bool ok = (field_count >= 8);
@@ -183,11 +254,34 @@ static void process_line(const char *line)
 
     // Handle scan mode
     if (is_scanning) {
+        // JanOS may reject the new scan while WPS owns the radio. Stop polling
+        // show_scan_results here: that command can return an older scan and
+        // make the rejected request look successful.
+        if (strstr(line, "\"code\":\"busy\"") != NULL) {
+            snprintf(scan_status, sizeof(scan_status), "Monster radio busy");
+            is_scanning = false;
+            scan_start_confirmed = false;
+            uart_scan_complete_callback_t complete = scan_callback;
+            void *complete_data = scan_callback_user_data;
+            scan_callback = NULL;
+            scan_callback_user_data = NULL;
+            if (complete) complete(NULL, 0, complete_data);
+            return;
+        }
+        // Only the JanOS success message confirms a new scan. Until then,
+        // show_scan_results output can be cached data from an earlier request.
+        if (strstr(line, "Background scan started (") != NULL) {
+            scan_start_confirmed = true;
+            snprintf(scan_status, sizeof(scan_status), "Scanning...");
+        }
+        if (!scan_start_confirmed) return;
         // Check for scan completion
-        if (strstr(line, "Scan results printed") != NULL) {
+        if (strstr(line, "Scan results printed") != NULL ||
+            strstr(line, "No networks found in last scan.") != NULL) {
             ESP_LOGI(TAG, "Scan complete, found %d networks", network_count);
             snprintf(scan_status, sizeof(scan_status), "Found %d networks", network_count);
             is_scanning = false;
+            scan_start_confirmed = false;
             
             if (scan_callback) {
                 scan_callback(networks, network_count, scan_callback_user_data);
@@ -220,6 +314,32 @@ static void process_line(const char *line)
     }
 }
 
+static void scan_finish_unknown(void)
+{
+    if (!is_scanning) return;
+    snprintf(scan_status, sizeof(scan_status), "Monster state unknown");
+    is_scanning = false;
+    scan_start_confirmed = false;
+    uart_scan_complete_callback_t complete = scan_callback;
+    void *complete_data = scan_callback_user_data;
+    scan_callback = NULL;
+    scan_callback_user_data = NULL;
+    if (complete) complete(NULL, 0, complete_data);
+}
+
+static void scan_poll(int64_t now)
+{
+    if (!is_scanning) return;
+    if (!scan_start_confirmed && now - scan_started_us >= SCAN_ACK_TIMEOUT_US) {
+        scan_finish_unknown();
+        return;
+    }
+    if (scan_start_confirmed && now - scan_last_poll_us >= 1000000) {
+        scan_last_poll_us = now;
+        uart_send_command("show_scan_results");
+    }
+}
+
 /**
  * @brief UART receive task
  */
@@ -249,13 +369,7 @@ static void uart_rx_task(void *arg)
             }
         }
 
-        if (is_scanning) {
-            int64_t now = esp_timer_get_time();
-            if (now - scan_last_poll_us >= 1000000) {
-                scan_last_poll_us = now;
-                uart_send_command("show_scan_results");
-            }
-        }
+        scan_poll(esp_timer_get_time());
     }
 }
 
@@ -409,16 +523,20 @@ esp_err_t uart_start_wifi_scan(uart_scan_complete_callback_t callback, void *use
     network_count = 0;
     memset(networks, 0, sizeof(networks));
     is_scanning = true;
+    scan_start_confirmed = false;
     scan_callback = callback;
     scan_callback_user_data = user_data;
-    scan_last_poll_us = esp_timer_get_time();
+    scan_started_us = esp_timer_get_time();
+    scan_last_poll_us = scan_started_us;
     snprintf(scan_status, sizeof(scan_status), "Starting scan...");
     
     xSemaphoreGive(uart_mutex);
 
     // Send scan command
     uart_flush_rx();
-    return uart_send_command("scan_networks");
+    esp_err_t sent = uart_send_command("scan_networks");
+    if (sent != ESP_OK) scan_finish_unknown();
+    return sent;
 }
 
 bool uart_is_scanning(void)
@@ -525,6 +643,83 @@ bool uart_check_board_ping(int timeout_ms)
     }
     
     return pong_received;
+}
+
+static void janos_version_response_callback(const char *line, void *user_data)
+{
+    (void)user_data;
+    if (!line) return;
+    const char *version = strstr(line, "JanOS version: ");
+    if (!version) return;
+    int major, minor, patch;
+    if (sscanf(version + strlen("JanOS version: "), "%d.%d.%d",
+               &major, &minor, &patch) != 3 ||
+        major < 0 || minor < 0 || patch < 0) return;
+    xSemaphoreTake(uart_mutex, portMAX_DELAY);
+    janos_version_major = major;
+    janos_version_minor = minor;
+    janos_version_patch = patch;
+    janos_version_received = true;
+    xSemaphoreGive(uart_mutex);
+}
+
+bool uart_check_janos_version(int timeout_ms)
+{
+    xSemaphoreTake(uart_mutex, portMAX_DELAY);
+    janos_version_major = janos_version_minor = janos_version_patch = -1;
+    janos_version_received = false;
+    xSemaphoreGive(uart_mutex);
+    uart_response_callback_t old_callback = line_callback;
+    void *old_user_data = line_callback_user_data;
+    uart_register_line_callback(janos_version_response_callback, NULL);
+    esp_err_t sent = uart_send_command("version");
+    for (int elapsed = 0; sent == ESP_OK && elapsed < timeout_ms &&
+                          !janos_version_received; elapsed += 10)
+        vTaskDelay(pdMS_TO_TICKS(10));
+    uart_register_line_callback(old_callback, old_user_data);
+    return janos_version_received;
+}
+
+bool uart_janos_version_at_least(int major, int minor, int patch)
+{
+    if (!uart_mutex) return false;
+    xSemaphoreTake(uart_mutex, portMAX_DELAY);
+    int current_major = janos_version_major;
+    int current_minor = janos_version_minor;
+    int current_patch = janos_version_patch;
+    xSemaphoreGive(uart_mutex);
+    if (current_major < 0) return false;
+    if (current_major != major) return current_major > major;
+    if (current_minor != minor) return current_minor > minor;
+    return current_patch >= patch;
+}
+
+static void wps_status_response_callback(const char *line, void *user_data)
+{
+    (void)user_data;
+    if (!line || !strstr(line, "\"record_type\":\"wps_status\"")) return;
+    if (strstr(line, "\"phase\":\"idle\"")) {
+        wps_probe_result = 0;
+    } else if (strstr(line, "\"phase\":\"preparing\"") ||
+               strstr(line, "\"phase\":\"running\"") ||
+               strstr(line, "\"phase\":\"cleanup\"") ||
+               strstr(line, "\"phase\":\"quarantined\"")) {
+        wps_probe_result = 1;
+    }
+}
+
+int uart_probe_wps_busy(int timeout_ms)
+{
+    wps_probe_result = -1;
+    uart_response_callback_t old_callback = line_callback;
+    void *old_user_data = line_callback_user_data;
+    uart_register_line_callback(wps_status_response_callback, NULL);
+    esp_err_t sent = uart_send_command("wps status");
+    for (int elapsed = 0; sent == ESP_OK && elapsed < timeout_ms &&
+                          wps_probe_result < 0; elapsed += 10)
+        vTaskDelay(pdMS_TO_TICKS(10));
+    uart_register_line_callback(old_callback, old_user_data);
+    return wps_probe_result;
 }
 
 static void subghz_status_response_callback(const char *line, void *user_data)
